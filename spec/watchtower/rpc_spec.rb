@@ -61,6 +61,16 @@ RSpec.describe Watchtower::RpcPool do
     expect { pool.first_answer { |c| c.call } }.to raise_error(described_class::AllFailed, 'a: HTTP 429; b: timeout')
   end
 
+  it 'collects every answer, skipping endpoints that fail' do
+    pool = described_class.new([fake_client.new('a', nil), fake_client.new('b', RuntimeError.new('down')), fake_client.new('c', nil)])
+    expect(pool.every_answer { |c| c.call }.map(&:label)).to eq(%w[a c])
+  end
+
+  it 'raises from every_answer only when no endpoint answers' do
+    pool = described_class.new([fake_client.new('a', RuntimeError.new('HTTP 429')), fake_client.new('b', RuntimeError.new('timeout'))])
+    expect { pool.every_answer { |c| c.call } }.to raise_error(described_class::AllFailed, 'a: HTTP 429; b: timeout')
+  end
+
   it 'never puts an API key in the failure message' do
     url = 'https://rpc.example/?api-key=SECRET'
     stub_request(:post, url).to_return(status: 500)

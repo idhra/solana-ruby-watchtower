@@ -187,6 +187,47 @@ RSpec.describe Watchtower::Monitor do
       expect(sent.last).to include('RESOLVED staked:location')
     end
 
+    context 'with two endpoints' do
+      let(:other) { FakeCluster.new.tap { |c| c.define_singleton_method(:label) { 'other-rpc' } } }
+      let(:monitor) do
+        described_class.new(Watchtower::Config.new(base_settings), store: store, notifier: outbox, heartbeat: nil,
+                                                                   rpc: Watchtower::RpcPool.new([cluster, other]),
+                                                                   logger: null_logger, clock: -> { now[0] })
+      end
+
+      it 'does not call a node missing when only one endpoint lacks it' do
+        cluster.gossip = [[STAKED, IP_1]]
+        monitor.check_gossip
+        expect(sent).to be_empty
+        expect(state('node:node-2').last_message).to eq('node-2 is in gossip as standby')
+        expect(state('rpc:gossip').last_message).to eq('answering via fake-rpc, other-rpc')
+      end
+
+      it 'alerts when every endpoint lacks the node' do
+        cluster.gossip = other.gossip = [[STAKED, IP_1]]
+        monitor.check_gossip
+        expect(sent).to eq(["[test] 🚨 node:node-2: node-2 (#{IP_2}) is not in gossip: the node is down or cut off"])
+      end
+
+      it 'uses the endpoints that answer when one fails' do
+        other.error = RuntimeError.new('HTTP 429')
+        cluster.gossip = [[STAKED, IP_1]]
+        monitor.check_gossip
+        expect(sent.last).to include("node-2 (#{IP_2}) is not in gossip")
+        expect(state('rpc:gossip')).not_to be_alerting
+      end
+
+      it 'takes the staked address from the first endpoint, so disagreement is not a flip' do
+        other.gossip = [[STAKED, IP_2], [STANDBY_1, IP_1]]
+        3.times do
+          monitor.check_gossip
+          advance(120)
+        end
+        expect(sent.grep(/moved|staked:location/)).to be_empty
+        expect(state('staked:gossip').last_message).to eq("staked identity in gossip on node-1 (#{IP_1})")
+      end
+    end
+
     it 'handles a single node with no standby key' do
       settings = base_settings('nodes' => { 'solo' => { 'ip' => IP_1 } })
       solo = described_class.new(Watchtower::Config.new(settings), store: store, notifier: outbox, heartbeat: nil,

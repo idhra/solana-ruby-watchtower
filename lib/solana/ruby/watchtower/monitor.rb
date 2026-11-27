@@ -55,13 +55,17 @@ module Solana::Ruby::Watchtower
 
     def check_gossip
       pubkeys = [config.identity, *config.nodes.map(&:unstaked_identity).compact]
-      answer = rpc_answer('rpc:gossip', config.failures_to_alert) do |rpc|
+      answers = rpc_answers('rpc:gossip', config.failures_to_alert) do |rpc|
         Observe.gossip(rpc, pubkeys: pubkeys, ips: config.nodes.map(&:ip))
       end
-      return unless answer
+      return unless answers
 
-      entries = answer.value
-      staked  = entries.find { |e| e.pubkey == config.identity }
+      # Every endpoint keeps its own copy of the gossip table, and one can lack a
+      # node for hours while answering without error. An entry counts if any
+      # endpoint has it; the staked address comes from the first endpoint that
+      # has one, so endpoints that disagree do not look like address flips.
+      entries = answers.flat_map(&:value).uniq
+      staked  = answers.lazy.filter_map { |a| a.value.find { |e| e.pubkey == config.identity } }.first
       evaluate_staked_gossip(staked)
       evaluate_staked_location(staked.ip) if staked
       config.nodes.each { |node| evaluate_node(node, entries.select { |e| e.ip == node.ip }) }
@@ -73,6 +77,15 @@ module Solana::Ruby::Watchtower
       answer = @rpc.first_answer { |rpc| yield rpc }
       evaluate(key, ok: true, message: "answering via #{answer.label}", failures_to_alert: failures_to_alert)
       answer
+    rescue RpcPool::AllFailed => e
+      evaluate(key, ok: false, message: "every RPC endpoint failed: #{e.message}", failures_to_alert: failures_to_alert)
+      nil
+    end
+
+    def rpc_answers(key, failures_to_alert)
+      answers = @rpc.every_answer { |rpc| yield rpc }
+      evaluate(key, ok: true, message: "answering via #{answers.map(&:label).join(', ')}", failures_to_alert: failures_to_alert)
+      answers
     rescue RpcPool::AllFailed => e
       evaluate(key, ok: false, message: "every RPC endpoint failed: #{e.message}", failures_to_alert: failures_to_alert)
       nil

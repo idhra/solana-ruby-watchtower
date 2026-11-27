@@ -79,7 +79,7 @@ module Solana::Ruby::Watchtower
     end
   end
 
-  # Endpoints tried in order; the first to answer wins.
+  # Endpoints tried in order; the first to answer wins, or every one is asked.
   class RpcPool
     class AllFailed < Solana::Ruby::Watchtower::Error; end
 
@@ -106,6 +106,22 @@ module Solana::Ruby::Watchtower
         errors << "#{client.label}: #{e.message}"
       end
       raise AllFailed, errors.join('; ')
+    end
+
+    # Yields every client and returns the answers of those that got through the
+    # block, in endpoint order. For questions where one endpoint's reply can be
+    # incomplete without being an error. Raises AllFailed only if none answered.
+    def every_answer
+      errors = []
+      answers = @clients.filter_map do |client|
+        Answer.new(value: yield(client), label: client.label)
+      rescue StandardError => e
+        errors << "#{client.label}: #{e.message}"
+        nil
+      end
+      raise AllFailed, errors.join('; ') if answers.empty?
+
+      answers
     end
   end
 end

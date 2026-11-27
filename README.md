@@ -67,7 +67,9 @@ heartbeat_url: https://hc-ping.com/<uuid>
 - **nodes**: every machine that may run the staked identity, keyed by the IP
   it gossips from. `unstaked_identity` is the key the node runs while it is the
   standby. Leave it out for a single node with no standby.
-- **rpc_urls**: tried in order, first answer wins. **Use providers your
+- **rpc_urls**: the vote check tries them in order and the first answer wins.
+  The gossip check asks all of them and merges their tables, because one
+  endpoint's table can lack a node without returning an error. **Use providers your
   failover tooling does not use.** If both rely on the same provider, one
   outage or rate limit blinds them together.
 - **notify**: `telegram` and/or `webhook` (`url:`, works with Slack and
