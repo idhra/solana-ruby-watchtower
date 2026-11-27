@@ -22,7 +22,7 @@ It depends only on the Ruby standard library.
 |---|---|---|
 | `voting` | 30 s | Last vote more than `max_vote_lag_slots` (100) behind the tip, or delinquent, for 2 checks in a row |
 | `vote_identity` | 30 s | The vote account points at an identity other than `identity` |
-| `rpc:votes`, `rpc:gossip` | each run | Every RPC endpoint failed (4 in a row for votes). "Couldn't ask" is never reported as "down" |
+| `rpc:votes`, `rpc:gossip` | each run | Every RPC endpoint failed (4 in a row for votes). "Couldn't ask" is never reported as "down". While one endpoint still answers, there is no alert |
 | `node:<name>` | 2 min | A node is missing from gossip, or it's running a key that is neither the staked identity nor its own standby key |
 | `staked:gossip` | 2 min | The staked identity is missing from gossip, or it's gossiping from an IP that isn't one of your nodes |
 | `staked:location` | 2 min | The staked identity's gossip address flipped between hosts 2+ times in 15 min, which suggests **two nodes running the staked identity** |
@@ -57,6 +57,7 @@ nodes:
   node-2: { ip: 203.0.113.20, unstaked_identity: <node-2 standby pubkey> }
 rpc_urls:
   - https://api.mainnet-beta.solana.com
+  - https://solana-rpc.publicnode.com
 notify:
   telegram:
     bot_token: <%= ENV['TELEGRAM_BOT_TOKEN'] %>
@@ -67,11 +68,19 @@ heartbeat_url: https://hc-ping.com/<uuid>
 - **nodes**: every machine that may run the staked identity, keyed by the IP
   it gossips from. `unstaked_identity` is the key the node runs while it is the
   standby. Leave it out for a single node with no standby.
-- **rpc_urls**: the vote check tries them in order and the first answer wins.
-  The gossip check asks all of them and merges their tables, because one
-  endpoint's table can lack a node without returning an error. **Use providers your
-  failover tooling does not use.** If both rely on the same provider, one
-  outage or rate limit blinds them together.
+- **rpc_urls**: list two or more, from different providers. The two checks
+  use them differently:
+  - The **vote check** tries them in order and stops at the first that answers,
+    so put your most reliable endpoint first. Later ones are fallbacks for when
+    it errors or times out.
+  - The **gossip check** asks every endpoint and merges their gossip tables. A
+    node counts as present if any endpoint that answered has it, and is reported
+    missing only when none do. Endpoints that fail are skipped. The staked
+    identity's address comes from the first endpoint, in list order, that has
+    it, so endpoints that disagree don't look like the address flipping.
+
+  **Use providers your failover tooling does not use.** If both rely on the
+  same provider, one outage or rate limit blinds them together.
 - **notify**: `telegram` and/or `webhook` (`url:`, works with Slack and
   Discord incoming webhooks). With neither, alerts are only logged.
 - **heartbeat_url**: a dead-man's switch such as healthchecks.io, Uptime Kuma or
@@ -98,7 +107,8 @@ For systemd, see [`examples/solana-watchtower.service`](examples/solana-watchtow
 
 **Where to run it:** anywhere except your validator nodes, and ideally not with
 the same hosting provider. A small VPS is plenty. Each gossip check downloads
-the full cluster node list (about 1.5 MB), which comes to roughly 1 GB a day.
+the full cluster node list (about 1.5 MB) from every endpoint in `rpc_urls`,
+which comes to roughly 1 GB a day per endpoint.
 
 ## Inside a Rails app
 
@@ -168,6 +178,13 @@ heartbeat service the same way a dead process is.
   identity's gossip entry for a long time after the node goes quiet. A dead
   active node is caught by the `voting` check, not by `node:<name>`. Standby
   (unstaked) entries expire quickly, so a dead standby is caught by gossip.
+- **An RPC endpoint's gossip table can be incomplete.** Each RPC node keeps
+  its own copy of the table, and some have been seen missing a live node for
+  hours while answering without error. Load-balanced providers can route you
+  to a different server depending on where you connect from, so a node can be
+  missing from the monitor's view and not from yours. This is why the gossip
+  check merges every endpoint's table: with a single endpoint, such a gap
+  causes a false `node:<name>` alert.
 - **Public RPC rate-limits by IP.** On shared hosting egress you may see
   `rpc:*` alerts. Add a second endpoint to `rpc_urls`.
 
