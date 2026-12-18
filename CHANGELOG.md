@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-18)
 
 - New `balances` check: the identity's and the vote account's SOL against
   warning, danger and critical levels set per account in the config. A message
