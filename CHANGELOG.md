@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- New `balances` check: the identity's and the vote account's SOL against
+  warning, danger and critical levels set per account in the config. A message
+  goes out on every change of level, a reminder on a per-level interval
+  (`level_realert_minutes`, default 30 min critical, 2 h danger, 24 h
+  warning), and RESOLVED once the balance is above every level.
+- New `versions` check: the version the staked identity and each standby key
+  advertise in gossip, against the Solana Foundation Delegation Program's
+  required versions for the cluster (`sfdp_cluster: mainnet` or `testnet`).
+  Danger when the current epoch's requirement is not met, warning ahead of a
+  coming epoch that raises it. The client is read from the version number:
+  Agave and its forks 1.x–9.x, Frankendancer 0.x, Firedancer 26.x and later.
+- `state_prefix` lets monitors for several validators share one store, such
+  as one ActiveRecord table.
+- `Runner.new` takes `schedule:` (as `Config#schedule` gives it) in place of
+  `votes_every:` and `gossip_every:`. `solana-watchtower run` runs every check
+  the config turns on.
+
 ## 0.1.1 (2026-11-27)
 
 - The gossip check asks every RPC endpoint and merges their gossip tables. An

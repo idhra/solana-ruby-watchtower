@@ -7,7 +7,8 @@ module Solana
     # The pieces, from the bottom up:
     #
     #   Rpc / RpcPool   JSON-RPC over net/http, tried endpoint by endpoint
-    #   Observe         reads the vote account and the gossip table
+    #   Observe         reads the vote account, gossip table, balances, versions
+    #   Sfdp            the versions the delegation program requires
     #   CheckState      alert state of one check: fire, remind, resolve
     #   Stores::*       where CheckStates live between runs
     #   Notifiers::*    where alerts go
@@ -27,6 +28,8 @@ require_relative 'watchtower/check_state'
 require_relative 'watchtower/stores/memory_store'
 require_relative 'watchtower/stores/file_store'
 require_relative 'watchtower/stores/active_record_store'
+require_relative 'watchtower/stores/prefixed_store'
+require_relative 'watchtower/sfdp'
 require_relative 'watchtower/notifiers'
 require_relative 'watchtower/heartbeat'
 require_relative 'watchtower/monitor'

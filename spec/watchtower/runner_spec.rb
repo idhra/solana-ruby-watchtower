@@ -7,7 +7,7 @@ RSpec.describe Watchtower::Runner do
   let(:runs) { [] }
   let(:monitor) { instance_double(Watchtower::Monitor) }
   let(:runner) do
-    described_class.new(monitor, logger: Logger.new(log), votes_every: 30, gossip_every: 120,
+    described_class.new(monitor, logger: Logger.new(log), schedule: { 'votes' => 30, 'gossip' => 120 },
                                  now: -> { clock[0] }, sleeper: ->(s) { clock[0] += s; runner.stop! if clock[0] >= 300 })
   end
 

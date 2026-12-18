@@ -69,3 +69,25 @@ RSpec.describe Watchtower::Stores::ActiveRecordStore do
     expect(store.all.map(&:key)).to eq(['node:a'])
   end
 end
+
+RSpec.describe Watchtower::Stores::PrefixedStore do
+  let(:inner) { Watchtower::Stores::MemoryStore.new }
+  let(:store) { described_class.new(inner, 'testnet') }
+
+  it 'saves under the prefix and hands states back under their own key' do
+    state = store.fetch('voting')
+    expect(state.key).to eq('voting')
+    state.alerting = true
+    store.save(state)
+
+    expect(inner.fetch('testnet:voting')).to be_alerting
+    expect(inner.fetch('voting')).not_to be_alerting
+    expect(store.fetch('voting')).to be_alerting
+  end
+
+  it 'lists only its own states' do
+    inner.save(Watchtower::CheckState.new(key: 'voting'))
+    store.save(Watchtower::CheckState.new(key: 'gossip'))
+    expect(store.all.map(&:key)).to eq(['gossip'])
+  end
+end

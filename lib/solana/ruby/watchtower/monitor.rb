@@ -5,8 +5,10 @@ require 'logger'
 module Solana::Ruby::Watchtower
   # Runs the checks for one validator and turns their results into alerts.
   #
-  #   monitor.check_votes   # every 30s: is the staked identity voting?
-  #   monitor.check_gossip  # every 2 min: are the nodes up, is only one staked?
+  #   monitor.check_votes     # every 30s: is the staked identity voting?
+  #   monitor.check_gossip    # every 2 min: are the nodes up, is only one staked?
+  #   monitor.check_balances  # every 5 min, with balances: set
+  #   monitor.check_versions  # every 10 min, with sfdp_cluster: set
   #
   # Each check key keeps a CheckState in the store, and posts when it goes bad,
   # every realert_minutes while it stays bad, and when it recovers:
@@ -17,16 +19,44 @@ module Solana::Ruby::Watchtower
   #   staked:gossip           staked identity absent from gossip, or on an unknown host
   #   staked:location         staked identity's address flipping between hosts
   #   node:<name>             a node absent from gossip, or running a key it should not
+  #
+  # and, leveled (warning, danger, critical; a message on every change of level):
+  #
+  #   rpc:balances            every RPC endpoint failed
+  #   balance:identity        balance below a configured level
+  #   balance:vote_account
+  #   rpc:versions, sfdp      every RPC endpoint, or the SFDP API, failed
+  #   version:staked          the staked identity's version fails SFDP's
+  #   version:<name>          requirements now (danger) or in a coming epoch (warning)
   class Monitor
-    CHECKS = %w[votes gossip].freeze
+    CHECKS = %w[votes gossip balances versions].freeze
+
+    # Version alerts use two of the levels.
+    VERSION_NOW      = 'danger'
+    VERSION_UPCOMING = 'warning'
+    ICONS = { 'critical' => '🆘', 'danger' => '🚨', 'warning' => '⚠️' }.freeze
+    # Alpenglow's target slot time; only used to say roughly when an epoch starts.
+    SECONDS_PER_SLOT = 0.4
+
+    # The check that writes each state key, for listing states by check.
+    def self.check_for(key)
+      case key
+      when 'rpc:votes', 'voting', 'vote_identity'         then 'votes'
+      when 'rpc:balances', /\Abalance:/                   then 'balances'
+      when 'rpc:versions', 'sfdp', /\Aversion:/           then 'versions'
+      else 'gossip'
+      end
+    end
 
     attr_reader :config, :store, :notifier
 
-    def initialize(config, store: nil, notifier: nil, rpc: nil, heartbeat: :from_config,
+    def initialize(config, store: nil, notifier: nil, rpc: nil, heartbeat: :from_config, sfdp: nil,
                    logger: Logger.new($stdout), clock: -> { Time.now.utc })
       @config   = config
       @logger   = logger
       @store    = store || Stores::FileStore.new(config.state_file)
+      @store    = Stores::PrefixedStore.new(@store, config.state_prefix) if config.state_prefix
+      @sfdp     = sfdp || Sfdp.new(config.sfdp_url, timeout: config.rpc_timeout_seconds)
       @notifier = notifier || Notifiers.build(config.notify, logger: logger)
       @rpc      = rpc || RpcPool.from_urls(config.rpc_urls, timeout: config.rpc_timeout_seconds)
       @heartbeat = heartbeat == :from_config ? (config.heartbeat_url && Heartbeat.new(config.heartbeat_url, logger: logger)) : heartbeat
@@ -37,7 +67,9 @@ module Solana::Ruby::Watchtower
       case check.to_s
       when 'votes'  then check_votes
       when 'gossip' then check_gossip
-      else raise ArgumentError, "unknown check #{check.inspect} (#{CHECKS.join(' or ')})"
+      when 'balances' then check_balances
+      when 'versions' then check_versions
+      else raise ArgumentError, "unknown check #{check.inspect} (#{CHECKS.join(', ')})"
       end
     end
 
@@ -71,7 +103,141 @@ module Solana::Ruby::Watchtower
       config.nodes.each { |node| evaluate_node(node, entries.select { |e| e.ip == node.ip }) }
     end
 
+    def check_balances
+      raise ConfigError, 'the balances check needs balances: in the config' if config.balances.empty?
+
+      pubkeys = config.balances.map { |rule| balance_pubkey(rule.account) }
+      answer  = rpc_answer('rpc:balances', config.rpc_failures_to_alert) { |rpc| Observe.balances(rpc, pubkeys) }
+      return unless answer
+
+      config.balances.zip(answer.value).each { |rule, lamports| evaluate_balance(rule, lamports) }
+    end
+
+    def check_versions
+      raise ConfigError, 'the versions check needs sfdp_cluster: in the config' unless config.sfdp_cluster
+
+      requirements = sfdp_requirements
+      targets = version_targets
+      answers = rpc_answers('rpc:versions', config.rpc_failures_to_alert) do |rpc|
+        [Observe.epoch_info(rpc), Observe.versions(rpc, targets.values)]
+      end
+      return unless answers && requirements
+
+      # As with gossip, an identity counts if any endpoint has it.
+      epoch    = answers.first.value.first
+      versions = answers.map { |a| a.value.last }.reduce { |all, more| more.merge(all) }
+      targets.each do |label, pubkey|
+        # Absent from gossip says nothing about its version; the gossip check
+        # reports the absence.
+        evaluate_version(label, versions[pubkey], epoch, requirements) if versions[pubkey]
+      end
+    end
+
     private
+
+    def balance_pubkey(account) = account == 'identity' ? config.identity : config.vote_account
+
+    def evaluate_balance(rule, lamports)
+      level  = Config::LEVELS.find { |l| rule.levels[l] && lamports < rule.levels[l] }
+      what   = "#{rule.account.tr('_', ' ')} #{short(balance_pubkey(rule.account))} holds #{sol(lamports)} SOL"
+      detail = level ? ", below the #{level} level of #{sol(rule.levels[level])} SOL" : ''
+      evaluate_level("balance:#{rule.account}", level, "#{what}#{detail}")
+    end
+
+    # The staked identity, wherever it runs, and each node's standby key.
+    def version_targets
+      { 'staked' => config.identity }.merge(config.nodes.select(&:unstaked_identity).to_h { |n| [n.name, n.unstaked_identity] })
+    end
+
+    def evaluate_version(label, version, epoch, requirements)
+      now_row  = requirements.select { |r| r.epoch <= epoch.epoch }.max_by(&:epoch) || requirements.first
+      problem  = Sfdp.problem(version, now_row)
+      upcoming = requirements.select { |r| r.epoch > epoch.epoch }.lazy
+                             .filter_map { |r| (p = Sfdp.problem(version, r)) && [r, p] }.first
+      who = label == 'staked' ? 'staked identity' : "#{label} standby"
+
+      level, message =
+        if problem
+          [VERSION_NOW, "#{who}: #{problem} required in epoch #{epoch.epoch}"]
+        elsif upcoming
+          row, why = upcoming
+          [VERSION_UPCOMING, "#{who}: #{why} required from epoch #{row.epoch} (#{starts_in(row.epoch, epoch)})"]
+        else
+          [nil, "#{who} runs #{Sfdp.client(version)} #{version}, within SFDP requirements"]
+        end
+      evaluate_level("version:#{label}", level, message)
+    end
+
+    def starts_in(target, epoch)
+      slots = (epoch.slots_in_epoch - epoch.slot_index) + ((target - epoch.epoch - 1) * epoch.slots_in_epoch)
+      hours = (slots * SECONDS_PER_SLOT / 3600.0).round
+      hours < 48 ? "starts in about #{hours} h" : "starts in about #{(hours / 24.0).round} days"
+    end
+
+    # The requirements, refetched every sfdp_refresh_minutes. When the API is
+    # down the last ones fetched are used, and the sfdp check alerts after as
+    # many failures as an RPC check.
+    def sfdp_requirements
+      state  = store.fetch('sfdp')
+      cached = state.data['cluster'] == config.sfdp_cluster ? state.data['rows'] : nil
+      fetched_at = state.data['fetched_at'] && Time.iso8601(state.data['fetched_at'])
+      fresh = cached && fetched_at && @clock.call - fetched_at < config.sfdp_refresh_minutes * 60
+
+      unless fresh
+        begin
+          cached = @sfdp.fetch(config.sfdp_cluster)
+          state.data = { 'cluster' => config.sfdp_cluster, 'rows' => cached, 'fetched_at' => @clock.call.utc.iso8601 }
+          epochs = cached.map { |r| r['epoch'] }
+          evaluate_state(state, ok: true, message: "requirements for epochs #{epochs.min}–#{epochs.max} from #{@sfdp.host}",
+                                failures_to_alert: config.rpc_failures_to_alert)
+        rescue Sfdp::Error => e
+          note = cached ? '; using the requirements fetched before' : ''
+          evaluate_state(state, ok: false, message: "SFDP requirements unavailable: #{e.message}#{note}",
+                                failures_to_alert: config.rpc_failures_to_alert)
+        end
+      end
+      cached&.map { |row| Sfdp.requirement(row) }
+    end
+
+    # A check with levels: a message whenever the level changes, a reminder
+    # every level_realert_minutes[level] while it holds, and RESOLVED when it
+    # clears. As with other alerts, nothing is recorded as sent until the
+    # notifier takes it, so a failed delivery is tried again next run.
+    def evaluate_level(key, level, message)
+      state    = store.fetch(key)
+      now      = @clock.call
+      previous = state.data['level']
+      state.last_message    = message
+      state.last_checked_at = now
+      state.consecutive_failures = level ? state.consecutive_failures + 1 : 0
+
+      text =
+        if level.nil?
+          "✅ RESOLVED #{key}: #{message}" if previous
+        elsif level != previous
+          was = previous ? " (was #{previous.upcase})" : ''
+          "#{ICONS[level]} #{level.upcase}#{was} #{key}: #{message}"
+        elsif state.last_alerted_at.nil? || now - state.last_alerted_at >= config.level_realert_minutes[level] * 60
+          "#{ICONS[level]} STILL #{level.upcase} #{key}: #{message}"
+        end
+
+      @logger.debug("#{key}: #{level || 'ok'}: #{message}")
+      if text
+        @logger.warn(text)
+        if @notifier.deliver(tag(text))
+          state.data = level ? { 'level' => level } : {}
+          state.alerting = !level.nil?
+          state.last_alerted_at = level && now
+          state.failing_since = level && (state.failing_since || now)
+        end
+      end
+      store.save(state)
+      state
+    end
+
+    def sol(lamports)
+      format('%.4f', lamports.to_f / Config::LAMPORTS_PER_SOL).sub(/\.?0+\z/, '')
+    end
 
     def rpc_answer(key, failures_to_alert)
       answer = @rpc.first_answer { |rpc| yield rpc }

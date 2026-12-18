@@ -12,7 +12,12 @@ role change, so they stay silent in the cases that matter most:
 
 This gem watches the validator from the cluster's side, over RPC, from a machine
 that is not one of your nodes. It checks the vote account and also the gossip
-table, so it can see each node and which identity it's running.
+table, so it can see each node and which identity it's running. It works just
+as well for a single node with no standby.
+
+It can also warn before trouble starts: when the identity or vote account runs
+low on SOL, and when a node's version falls outside what the Solana Foundation
+Delegation Program requires, now or from a coming epoch.
 
 It depends only on the Ruby standard library.
 
@@ -27,10 +32,29 @@ It depends only on the Ruby standard library.
 | `staked:gossip` | 2 min | The staked identity is missing from gossip, or it's gossiping from an IP that isn't one of your nodes |
 | `staked:location` | 2 min | The staked identity's gossip address flipped between hosts 2+ times in 15 min, which suggests **two nodes running the staked identity** |
 
+Two more checks are optional, turned on by `balances:` and `sfdp_cluster:` in
+the config. Their alerts have levels (⚠️ warning, 🚨 danger, 🆘 critical):
+
+| Check | Every | Alerts when |
+|---|---|---|
+| `balance:identity`, `balance:vote_account` | 5 min | The account's SOL is below a level you set, e.g. warning under 5, critical under 0.83 |
+| `version:staked`, `version:<node>` | 10 min | The version the staked identity or a node's standby key runs in gossip fails the [SFDP](https://solana.org/delegation-program) requirement for the current epoch (danger), or for a coming epoch that raises it (warning) |
+| `rpc:balances`, `rpc:versions`, `sfdp` | each run | Every RPC endpoint, or the SFDP API, failed. The last requirements fetched are used meanwhile |
+
+The versions check reads the client from the version number, since the clients
+number their releases far apart: Agave and its forks (Jito, BAM and others) are
+1.x to 9.x, Frankendancer is 0.x and Firedancer is 26.x and later. It needs no
+setting for which client a node runs, and it keeps working when a node switches.
+
+A leveled alert is sent whenever the level changes, getting worse or better
+(`🚨 DANGER (was WARNING)`, `⚠️ WARNING (was CRITICAL)` after a partial top-up). It is
+repeated on that level's interval, `level_realert_minutes` (30 min critical,
+2 h danger, 24 h warning), and followed by ✅ RESOLVED once all is well.
+
 A single change of the staked identity's address is a normal role switch. It
 gets an informational message, not an alert.
 
-Every alert is sent once when the check goes bad. It's repeated every
+Every other alert is sent once when the check goes bad. It's repeated every
 `realert_minutes` (30) while the check stays bad, and followed by ✅ RESOLVED
 when it clears. Each message starts with `[name]`, so one chat can serve
 several validators. If the notifier fails, the alert is offered again on the
@@ -68,24 +92,45 @@ heartbeat_url: https://hc-ping.com/<uuid>
 - **nodes**: every machine that may run the staked identity, keyed by the IP
   it gossips from. `unstaked_identity` is the key the node runs while it is the
   standby. Leave it out for a single node with no standby.
-- **rpc_urls**: list two or more, from different providers. The two checks
-  use them differently:
-  - The **vote check** tries them in order and stops at the first that answers,
-    so put your most reliable endpoint first. Later ones are fallbacks for when
-    it errors or times out.
-  - The **gossip check** asks every endpoint and merges their gossip tables. A
-    node counts as present if any endpoint that answered has it, and is reported
-    missing only when none do. Endpoints that fail are skipped. The staked
-    identity's address comes from the first endpoint, in list order, that has
-    it, so endpoints that disagree don't look like the address flipping.
+- **rpc_urls**: list two or more, from different providers. The checks use
+  them in two ways:
+  - The **vote** and **balances checks** try them in order and stop at the first
+    that answers, so put your most reliable endpoint first. Later ones are
+    fallbacks for when it errors or times out.
+  - The **gossip** and **versions checks** ask every endpoint and merge their
+    gossip tables. A node counts as present if any endpoint that answered has
+    it, and is reported missing only when none do. Endpoints that fail are
+    skipped. The staked identity's address comes from the first endpoint, in
+    list order, that has it, so endpoints that disagree don't look like the
+    address flipping.
 
   **Use providers your failover tooling does not use.** If both rely on the
   same provider, one outage or rate limit blinds them together.
 - **notify**: `telegram` and/or `webhook` (`url:`, works with Slack and
   Discord incoming webhooks). With neither, alerts are only logged.
+- **balances** (optional): levels in SOL for `identity` and/or `vote_account`,
+  any of `critical`, `danger` and `warning`, each lower than the next:
+
+  ```yaml
+  balances:
+    identity:     { warning: 3, danger: 2 }
+    vote_account: { warning: 5, danger: 2, critical: 0.83 }
+  ```
+- **sfdp_cluster** (optional): `mainnet` or `testnet`, to check versions
+  against the delegation program's requirements for that cluster. They come
+  from `sfdp_url` (the public API at api.solana.org) and are refetched every
+  `sfdp_refresh_minutes` (60).
+- **state_prefix** (optional): saves every check's state as `<prefix>:<key>`,
+  so monitors for several validators can share one store. Alert text is
+  unchanged; `name` is what tells the validators apart in a chat.
 - **heartbeat_url**: a dead-man's switch such as healthchecks.io, Uptime Kuma or
   Better Stack. It's pinged after every vote check. Without it, a monitor that
   dies takes its alerts down with it.
+
+Intervals and thresholds have defaults; [`examples/watchtower.yml`](examples/watchtower.yml)
+lists every one. The intervals are `votes_interval_seconds` (30),
+`gossip_interval_seconds` (120), `balances_interval_seconds` (300) and
+`versions_interval_seconds` (600).
 
 The file goes through ERB, so secrets can stay in the environment. Every value
 is validated at startup; a bad config exits with status 2 and a message.
@@ -94,8 +139,8 @@ is validated at startup; a bad config exits with status 2 and a message.
 
 ```bash
 solana-watchtower notify-test -c watchtower.yml   # check the alert channel first
-solana-watchtower check votes -c watchtower.yml   # one check, prints the results
-solana-watchtower run -c watchtower.yml           # run until SIGINT/SIGTERM
+solana-watchtower check votes -c watchtower.yml   # one check (votes, gossip, balances, versions)
+solana-watchtower run -c watchtower.yml           # every configured check until SIGINT/SIGTERM
 solana-watchtower status -c watchtower.yml        # stored state of every check
 ```
 
@@ -104,11 +149,14 @@ atomically), so after a restart it neither repeats alerts already sent nor
 forgets one that is firing. `-v` logs every check result.
 
 For systemd, see [`examples/solana-watchtower.service`](examples/solana-watchtower.service).
+To watch several validators, run one process per config file, each with its own
+`state_file`.
 
 **Where to run it:** anywhere except your validator nodes, and ideally not with
 the same hosting provider. A small VPS is plenty. Each gossip check downloads
-the full cluster node list (about 1.5 MB) from every endpoint in `rpc_urls`,
-which comes to roughly 1 GB a day per endpoint.
+the full cluster node list (about 1.5 MB on mainnet) from every endpoint in
+`rpc_urls`, which comes to roughly 1 GB a day per endpoint. The versions check
+downloads it too, every 10 minutes, adding about 0.2 GB a day per endpoint.
 
 ## Inside a Rails app
 
@@ -162,7 +210,37 @@ production:
     class: WatchtowerJob
     args: [ 'gossip' ]
     schedule: every 2 minutes
+  # With balances: and sfdp_cluster: in the config.
+  watchtower_balances:
+    class: WatchtowerJob
+    args: [ 'balances' ]
+    schedule: every 5 minutes
+  watchtower_versions:
+    class: WatchtowerJob
+    args: [ 'versions' ]
+    schedule: every 10 minutes
 ```
+
+To watch several validators from one app, give each its own config file and a
+`state_prefix`, so their states can share the table, and pass the job which one
+to load:
+
+```ruby
+CONFIGS = { 'mainnet' => 'config/watchtower.yml', 'testnet' => 'config/watchtower_testnet.yml' }.freeze
+
+limits_concurrency to: 1, key: ->(check, network = 'mainnet') { "watchtower-#{network}-#{check}" }, on_conflict: :discard
+
+def perform(check, network = 'mainnet')
+  Solana::Ruby::Watchtower::Monitor.new(
+    Solana::Ruby::Watchtower::Config.load(Rails.root.join(CONFIGS.fetch(network))),
+    store:  Solana::Ruby::Watchtower::Stores::ActiveRecordStore.new(WatchtowerCheck),
+    logger: Rails.logger
+  ).run(check)
+end
+```
+
+With Solid Queue, put each validator's checks on a queue with its own worker
+thread, so a slow endpoint for one never delays the checks of another.
 
 A failing job never pings the heartbeat, so a crash loop is caught by the
 heartbeat service the same way a dead process is.
@@ -185,6 +263,14 @@ heartbeat service the same way a dead process is.
   missing from the monitor's view and not from yours. This is why the gossip
   check merges every endpoint's table: with a single endpoint, such a gap
   causes a false `node:<name>` alert.
+- **Versions are what gossip says.** The check trusts the version string a node
+  advertises. A node that reports a placeholder such as `9.9.99` is read as
+  Agave and passes. A standby key's version is checked only while that node is
+  the standby; while it runs the staked identity, `version:staked` covers it.
+- **Coming epochs are only as far ahead as the SFDP API lists.** That is
+  usually a few epochs. The estimate of when one starts assumes 400 ms slots.
+- **Balance levels are fixed amounts.** They don't follow the cost of an
+  epoch's VAT or fees, so revisit them when those change.
 - **Public RPC rate-limits by IP.** On shared hosting egress you may see
   `rpc:*` alerts. Add a second endpoint to `rpc_urls`.
 

@@ -11,8 +11,10 @@ Gem::Specification.new do |spec|
     Watches a Solana validator from the cluster's side, the way agave-watchtower
     does, and adds the checks an active/standby pair needs: each node present in
     gossip, the staked identity on a known host, and the staked identity
-    advertised by two nodes at once. Alerts go to Telegram or a webhook (Slack or
-    Discord) once, again while a problem lasts, and when it clears.
+    advertised by two nodes at once. It can also watch the identity and vote
+    account balances, and the versions the Solana Foundation Delegation Program
+    requires. Alerts go to Telegram or a webhook (Slack or Discord) once, again
+    while a problem lasts, and when it clears.
   DESC
   spec.homepage              = 'https://github.com/idhra/solana-ruby-watchtower'
   spec.license               = 'MIT'

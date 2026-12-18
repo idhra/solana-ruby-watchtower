@@ -32,6 +32,20 @@ RSpec.describe Watchtower::CLI do
     expect(out.string).to match(/ok\s+voting\s+voting, 2 slots/)
   end
 
+  it 'runs the balances check and shows the level in status' do
+    File.write(config_path, base_settings('rpc_urls' => [rpc_url],
+                                          'balances' => { 'vote_account' => { 'warning' => 5, 'critical' => 0.83 } }).to_yaml)
+    rpc_reply('getMultipleAccounts', 'value' => [{ 'lamports' => 4_000_000_000 }])
+    expect(cli('check', 'balances', '-c', config_path)).to eq(0)
+    expect(out.string).to match(/WARNING\s+balance:vote_account\s+vote account Vote1111… holds 4 SOL/)
+    expect(out.string).not_to include('voting')
+  end
+
+  it 'refuses a check the config does not turn on' do
+    expect(cli('check', 'versions', '-c', config_path)).to eq(2)
+    expect(err.string).to include('sfdp_cluster')
+  end
+
   it 'explains a bad config and exits 2' do
     File.write(config_path, base_settings('identity' => 'nope').to_yaml)
     expect(cli('check', 'votes', '-c', config_path)).to eq(2)

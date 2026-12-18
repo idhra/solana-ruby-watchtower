@@ -7,7 +7,7 @@ module Solana::Ruby::Watchtower
   # solana-watchtower COMMAND [options]
   #
   #   run                  run the checks on their intervals until SIGINT/SIGTERM
-  #   check votes|gossip   run one check once and exit (for cron or a systemd timer)
+  #   check CHECK          run one check once and exit (for cron or a systemd timer)
   #   status               print each check's stored state
   #   notify-test          send a test message through the configured notifiers
   class CLI
@@ -16,7 +16,8 @@ module Solana::Ruby::Watchtower
 
       Commands:
         run                  run the checks on their intervals until SIGINT/SIGTERM
-        check votes|gossip   run one check once and exit
+        check CHECK          run one check once and exit: votes, gossip,
+                             balances or versions
         status               print each check's stored state
         notify-test          send a test message through the configured notifiers
 
@@ -79,12 +80,11 @@ module Solana::Ruby::Watchtower
     def monitor = @monitor ||= Monitor.new(config, logger: logger)
 
     def run_forever
-      runner = Runner.new(monitor, logger: logger,
-                                   votes_every: config.votes_interval_seconds,
-                                   gossip_every: config.gossip_interval_seconds)
+      runner = Runner.new(monitor, logger: logger, schedule: config.schedule)
       %w[INT TERM].each { |signal| trap(signal) { runner.stop! } }
       logger.info("watching #{config.name}: vote account #{config.vote_account}, " \
-                  "nodes #{config.nodes.map(&:name).join(', ')}, via #{config.rpc_urls.map { |u| URI(u).host }.join(', ')}")
+                  "nodes #{config.nodes.map(&:name).join(', ')}, via #{config.rpc_urls.map { |u| URI(u).host }.join(', ')}; " \
+                  "checks #{config.schedule.keys.join(', ')}")
       runner.run
       logger.info('stopped')
       0
@@ -94,12 +94,14 @@ module Solana::Ruby::Watchtower
       raise ConfigError, "check needs one of: #{Monitor::CHECKS.join(', ')}" unless Monitor::CHECKS.include?(check)
 
       monitor.run(check)
-      print_states(monitor.store.all.select { |s| belongs_to?(s.key, check) })
+      print_states(monitor.store.all.select { |s| Monitor.check_for(s.key) == check })
       0
     end
 
     def status
-      print_states(Stores::FileStore.new(config.state_file).all)
+      store = Stores::FileStore.new(config.state_file)
+      store = Stores::PrefixedStore.new(store, config.state_prefix) if config.state_prefix
+      print_states(store.all)
       0
     end
 
@@ -114,10 +116,6 @@ module Solana::Ruby::Watchtower
       end
     end
 
-    def belongs_to?(key, check)
-      check == 'votes' ? %w[rpc:votes voting vote_identity].include?(key) : !%w[rpc:votes voting vote_identity].include?(key)
-    end
-
     def print_states(states)
       if states.empty?
         @out.puts "no state yet in #{config.state_file}"
@@ -125,7 +123,11 @@ module Solana::Ruby::Watchtower
       end
       width = states.map { |s| s.key.size }.max
       states.sort_by(&:key).each do |s|
-        flag = s.alerting? ? 'ALERT' : (s.consecutive_failures.positive? ? 'fail ' : 'ok   ')
+        flag = if s.alerting? then (s.data['level'] || 'alert').upcase
+               elsif s.consecutive_failures.positive? then 'fail'
+               else 'ok'
+               end
+        flag = flag.ljust(8)
         @out.puts "#{flag}  #{s.key.ljust(width)}  #{s.last_message}"
       end
     end

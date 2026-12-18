@@ -4,16 +4,20 @@
 # the monitor makes of them and what it sends.
 RSpec.describe Watchtower::Monitor do
   class FakeCluster
-    attr_accessor :slot, :last_vote, :delinquent, :node_pubkey, :found, :gossip, :error
+    attr_accessor :slot, :last_vote, :delinquent, :node_pubkey, :found, :gossip, :error, :lamports, :versions, :epoch
 
     def initialize
       @slot, @last_vote, @delinquent, @node_pubkey, @found = 1000, 997, false, STAKED, true
       @gossip = [[STAKED, IP_1], [STANDBY_2, IP_2]]
+      @lamports = { STAKED => 10 * 10**9, VOTE => 20 * 10**9 }
+      @versions = { STAKED => '4.5.0', STANDBY_2 => '4.5.0' }
+      # Epoch 1118, 1,000 slots in: 431,000 slots (about 48 h) left in it.
+      @epoch = { 'epoch' => 1118, 'slotIndex' => 1000, 'slotsInEpoch' => 432_000 }
     end
 
     def label = 'fake-rpc'
 
-    def call(method, _params = [])
+    def call(method, params = [])
       raise error if error
 
       case method
@@ -22,7 +26,11 @@ RSpec.describe Watchtower::Monitor do
         account = { 'votePubkey' => VOTE, 'nodePubkey' => node_pubkey, 'lastVote' => last_vote }
         list = found ? [account] : []
         delinquent ? { 'current' => [], 'delinquent' => list } : { 'current' => list, 'delinquent' => [] }
-      when 'getClusterNodes' then gossip.map { |pubkey, ip| { 'pubkey' => pubkey, 'gossip' => "#{ip}:8000" } }
+      when 'getClusterNodes'
+        gossip.map { |pubkey, ip| { 'pubkey' => pubkey, 'gossip' => "#{ip}:8000", 'version' => versions[pubkey] } }
+      when 'getMultipleAccounts'
+        { 'value' => params.first.map { |pk| lamports.key?(pk) ? { 'lamports' => lamports[pk] } : nil } }
+      when 'getEpochInfo' then epoch
       end
     end
   end
@@ -238,7 +246,213 @@ RSpec.describe Watchtower::Monitor do
     end
   end
 
+  describe 'balances' do
+    let(:settings) do
+      base_settings('balances' => { 'identity' => { 'warning' => 3, 'danger' => 2 },
+                                    'vote_account' => { 'warning' => 5, 'danger' => 2, 'critical' => 0.83 } })
+    end
+    let(:monitor) do
+      described_class.new(Watchtower::Config.new(settings), store: store, notifier: outbox, heartbeat: nil,
+                                                            rpc: Watchtower::RpcPool.new([cluster]), logger: null_logger,
+                                                            clock: -> { now[0] })
+    end
+
+    def sol(amount) = (amount * 10**9).round
+
+    it 'posts nothing above every level' do
+      monitor.check_balances
+      expect(sent).to be_empty
+      expect(state('balance:vote_account').last_message).to eq('vote account Vote1111… holds 20 SOL')
+      expect(state('balance:identity').last_message).to eq('identity Stake111… holds 10 SOL')
+    end
+
+    it 'sends each level as the balance falls, then RESOLVED' do
+      [4.5, 1.5, 0.8].each do |amount|
+        cluster.lamports[VOTE] = sol(amount)
+        monitor.check_balances
+      end
+      expect(sent).to eq([
+        '[test] ⚠️ WARNING balance:vote_account: vote account Vote1111… holds 4.5 SOL, below the warning level of 5 SOL',
+        '[test] 🚨 DANGER (was WARNING) balance:vote_account: vote account Vote1111… holds 1.5 SOL, below the danger level of 2 SOL',
+        '[test] 🆘 CRITICAL (was DANGER) balance:vote_account: vote account Vote1111… holds 0.8 SOL, below the critical level of 0.83 SOL'
+      ])
+
+      cluster.lamports[VOTE] = sol(3)
+      monitor.check_balances
+      expect(sent.last).to start_with('[test] ⚠️ WARNING (was CRITICAL) balance:vote_account:')
+
+      cluster.lamports[VOTE] = sol(6)
+      monitor.check_balances
+      expect(sent.last).to eq('[test] ✅ RESOLVED balance:vote_account: vote account Vote1111… holds 6 SOL')
+      expect(state('balance:vote_account')).not_to be_alerting
+    end
+
+    it 'reminds on the interval of the level it is at' do
+      cluster.lamports[STAKED] = sol(1.9)
+      monitor.check_balances
+      advance(119 * 60)
+      monitor.check_balances
+      expect(sent.size).to eq(1)
+      advance(60)
+      monitor.check_balances
+      expect(sent.last).to start_with('[test] 🚨 STILL DANGER balance:identity:')
+    end
+
+    it 'counts a missing account as empty' do
+      cluster.lamports.delete(VOTE)
+      monitor.check_balances
+      expect(sent.last).to include('CRITICAL', 'holds 0 SOL')
+    end
+
+    it 'sends a level change again when the notifier failed' do
+      outbox.working = false
+      cluster.lamports[STAKED] = sol(2.5)
+      monitor.check_balances
+      outbox.working = true
+      monitor.check_balances
+      expect(sent.size).to eq(2)
+      expect(sent.last).to start_with('[test] ⚠️ WARNING balance:identity:')
+      expect(state('balance:identity')).to be_alerting
+    end
+
+    it 'leaves the balances alone while RPC is down' do
+      cluster.lamports[STAKED] = sol(2.5)
+      monitor.check_balances
+      cluster.error = RuntimeError.new('HTTP 503')
+      4.times { monitor.check_balances }
+      expect(sent.last).to include('rpc:balances: every RPC endpoint failed')
+      expect(state('balance:identity').data).to eq('level' => 'warning')
+    end
+
+    it 'refuses to run without balances in the config' do
+      plain = described_class.new(Watchtower::Config.new(base_settings), store: store, notifier: outbox, heartbeat: nil,
+                                                                          rpc: Watchtower::RpcPool.new([cluster]), logger: null_logger)
+      expect { plain.run('balances') }.to raise_error(Watchtower::ConfigError, /balances:/)
+    end
+  end
+
+  describe 'versions' do
+    class FakeSfdp
+      attr_accessor :rows, :error, :calls
+
+      def initialize
+        @calls = 0
+        @rows = [1117, 1118, 1119, 1120].map { |e| row(e, agave: '4.5.0', firedancer: '26.11.2') }
+      end
+
+      def row(epoch, agave:, firedancer:, agave_max: nil)
+        { 'epoch' => epoch, 'agave_min_version' => agave, 'agave_max_version' => agave_max,
+          'firedancer_min_version' => 'client not allowed', 'firedancer_max_version' => nil,
+          'firedancer_full_min_version' => firedancer, 'firedancer_full_max_version' => nil }
+      end
+
+      def host = 'sfdp.example'
+
+      def fetch(cluster)
+        @calls += 1
+        raise Watchtower::Sfdp::Error, 'sfdp.example answered HTTP 502' if error
+        raise "asked for #{cluster}" unless cluster == 'testnet'
+
+        rows
+      end
+    end
+
+    let(:sfdp) { FakeSfdp.new }
+    let(:monitor) do
+      described_class.new(Watchtower::Config.new(base_settings('sfdp_cluster' => 'testnet')),
+                          store: store, notifier: outbox, heartbeat: nil, sfdp: sfdp,
+                          rpc: Watchtower::RpcPool.new([cluster]), logger: null_logger, clock: -> { now[0] })
+    end
+
+    it 'posts nothing while every key meets the requirements' do
+      monitor.check_versions
+      expect(sent).to be_empty
+      expect(state('version:staked').last_message).to eq('staked identity runs agave 4.5.0, within SFDP requirements')
+      expect(state('version:node-2').last_message).to eq('node-2 standby runs agave 4.5.0, within SFDP requirements')
+      expect(state('sfdp').last_message).to eq('requirements for epochs 1117–1120 from sfdp.example')
+    end
+
+    it 'skips a key that is not in gossip' do
+      monitor.check_versions
+      expect(store.all.map(&:key)).not_to include('version:node-1')
+    end
+
+    it 'warns ahead of an epoch that raises the minimum' do
+      sfdp.rows[3] = sfdp.row(1120, agave: '4.5.1', firedancer: '26.12.0')
+      monitor.check_versions
+      expect(sent).to include('[test] ⚠️ WARNING version:staked: staked identity: agave 4.5.0 is below the minimum 4.5.1 ' \
+                              'required from epoch 1120 (starts in about 4 days)')
+    end
+
+    it 'is a danger once the current epoch requires more' do
+      sfdp.rows[1] = sfdp.row(1118, agave: '4.5.1', firedancer: '26.12.0')
+      monitor.check_versions
+      expect(sent).to include('[test] 🚨 DANGER version:staked: staked identity: agave 4.5.0 is below the minimum 4.5.1 ' \
+                              'required in epoch 1118')
+    end
+
+    it 'reads Firedancer and bars Frankendancer by version number' do
+      cluster.versions = { STAKED => '26.11.4', STANDBY_2 => '0.9.3' }
+      monitor.check_versions
+      expect(state('version:staked')).not_to be_alerting
+      expect(sent).to eq(['[test] 🚨 DANGER version:node-2: node-2 standby: frankendancer 0.9.3: client not allowed ' \
+                          'required in epoch 1118'])
+    end
+
+    it 'flags a version above the maximum' do
+      sfdp.rows[1] = sfdp.row(1118, agave: '4.4.0', firedancer: '26.11.2', agave_max: '4.4.9')
+      monitor.check_versions
+      expect(sent.first).to include('agave 4.5.0 is above the maximum 4.4.9')
+    end
+
+    it 'refetches the requirements only after sfdp_refresh_minutes' do
+      monitor.check_versions
+      advance(59 * 60)
+      monitor.check_versions
+      expect(sfdp.calls).to eq(1)
+      advance(60)
+      monitor.check_versions
+      expect(sfdp.calls).to eq(2)
+    end
+
+    it 'keeps using the last requirements while the API is down, and alerts on the fourth failure' do
+      sfdp.rows[3] = sfdp.row(1120, agave: '4.5.1', firedancer: '26.12.0')
+      monitor.check_versions
+      sent.clear
+      sfdp.error = true
+      4.times do
+        advance(3600)
+        monitor.check_versions
+      end
+      expect(sent).to eq(['[test] 🚨 sfdp: SFDP requirements unavailable: sfdp.example answered HTTP 502; ' \
+                          'using the requirements fetched before'])
+      expect(state('version:staked').data).to eq('level' => 'warning')
+    end
+
+    it 'does nothing to the versions with no requirements at all' do
+      sfdp.error = true
+      monitor.check_versions
+      expect(store.all.map(&:key)).to contain_exactly('sfdp', 'rpc:versions')
+    end
+  end
+
+  describe 'state_prefix' do
+    it 'keeps two validators apart in one store, with unprefixed alerts' do
+      other = described_class.new(Watchtower::Config.new(base_settings('name' => 'other', 'state_prefix' => 'testnet')),
+                                  store: store, notifier: outbox, heartbeat: nil,
+                                  rpc: Watchtower::RpcPool.new([FakeCluster.new.tap { |c| c.last_vote = 1 }]),
+                                  logger: null_logger)
+      2.times do
+        monitor.check_votes
+        other.check_votes
+      end
+      expect(sent).to eq(['[other] 🚨 voting: last vote 999 slots behind the tip (limit 100)'])
+      expect(store.fetch('voting')).not_to be_alerting
+      expect(store.fetch('testnet:voting')).to be_alerting
+    end
+  end
+
   it 'rejects an unknown check name' do
-    expect { monitor.run('everything') }.to raise_error(ArgumentError, /votes or gossip/)
+    expect { monitor.run('everything') }.to raise_error(ArgumentError, /votes, gossip, balances, versions/)
   end
 end

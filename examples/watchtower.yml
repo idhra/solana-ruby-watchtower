@@ -43,6 +43,18 @@ notify:
 
 # Relative to this file.
 state_file: watchtower-state.json
+# Only needed when several monitors share one store (a Rails table, say).
+# state_prefix: mainnet
+
+# Optional: alert on low balances, in SOL. Levels are critical < danger <
+# warning; give each account any of them.
+# balances:
+#   identity:     { warning: 3, danger: 2 }
+#   vote_account: { warning: 5, danger: 2, critical: 0.83 }
+
+# Optional: check the running versions against the Solana Foundation
+# Delegation Program's requirements for this cluster (mainnet or testnet).
+# sfdp_cluster: mainnet
 
 # Thresholds (these are the defaults).
 # max_vote_lag_slots: 100
@@ -54,3 +66,7 @@ state_file: watchtower-state.json
 # votes_interval_seconds: 30
 # gossip_interval_seconds: 120
 # rpc_timeout_seconds: 10
+# balances_interval_seconds: 300
+# versions_interval_seconds: 600
+# sfdp_refresh_minutes: 60
+# level_realert_minutes: { critical: 30, danger: 120, warning: 1440 }

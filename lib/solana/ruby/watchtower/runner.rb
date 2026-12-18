@@ -8,11 +8,13 @@ module Solana::Ruby::Watchtower
   # A check that raises is logged and tried again on schedule; the vote check
   # then skips its heartbeat ping, which is how a crash loop gets noticed.
   class Runner
-    def initialize(monitor, logger:, votes_every:, gossip_every:,
+    # schedule maps each check to run to its interval in seconds, as
+    # Config#schedule gives it.
+    def initialize(monitor, logger:, schedule:,
                    now: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }, sleeper: ->(s) { sleep(s) })
       @monitor  = monitor
       @logger   = logger
-      @schedule = { 'votes' => votes_every, 'gossip' => gossip_every }
+      @schedule = schedule.transform_keys(&:to_s)
       @now      = now
       @sleeper  = sleeper
       @stop     = false

@@ -11,6 +11,8 @@ module Solana::Ruby::Watchtower
 
     GossipEntry = Data.define(:pubkey, :ip)
 
+    EpochInfo = Data.define(:epoch, :slot_index, :slots_in_epoch)
+
     def vote_account(rpc, vote_pubkey)
       # Both at processed: lastVote is reported at the commitment asked for, so
       # comparing it to a confirmed slot would add a steady false lag.
@@ -31,6 +33,29 @@ module Solana::Ruby::Watchtower
       rpc.call('getClusterNodes', []).filter_map do |node|
         entry = GossipEntry.new(pubkey: node['pubkey'], ip: host(node['gossip']))
         entry if pubkeys.include?(entry.pubkey) || ips.include?(entry.ip)
+      end
+    end
+
+    # Lamports held by each pubkey, in the order given; 0 for an account that
+    # does not exist. One call, so the balances are read at the same slot.
+    def balances(rpc, pubkeys)
+      # Only the lamports are wanted: a zero-length slice skips the account data.
+      result = rpc.call('getMultipleAccounts', [pubkeys, { 'commitment' => 'confirmed', 'encoding' => 'base64',
+                                                           'dataSlice' => { 'offset' => 0, 'length' => 0 } }])
+      Array(result['value']).map { |account| account ? Integer(account['lamports']) : 0 }
+    end
+
+    def epoch_info(rpc)
+      info = rpc.call('getEpochInfo', [])
+      EpochInfo.new(epoch: Integer(info['epoch']), slot_index: Integer(info['slotIndex']),
+                    slots_in_epoch: Integer(info['slotsInEpoch']))
+    end
+
+    # The software version each of the given identities advertises in gossip,
+    # for those that are in it.
+    def versions(rpc, pubkeys)
+      rpc.call('getClusterNodes', []).each_with_object({}) do |node, found|
+        found[node['pubkey']] = node['version'] if pubkeys.include?(node['pubkey']) && node['version']
       end
     end
 
