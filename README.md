@@ -135,6 +135,49 @@ lists every one. The intervals are `votes_interval_seconds` (30),
 The file goes through ERB, so secrets can stay in the environment. Every value
 is validated at startup; a bad config exits with status 2 and a message.
 
+## Monitoring testnet
+
+The config has no cluster setting. **The cluster you watch is whichever one
+`rpc_urls` points at.** If you leave `rpc_urls` out, it defaults to
+`https://api.mainnet-beta.solana.com`, so a testnet config without it watches
+mainnet. There the testnet vote account doesn't exist, and every vote check
+fails. Always set testnet endpoints:
+
+```yaml
+name: my-validator-testnet
+vote_account: <testnet vote account pubkey>
+identity: <testnet staked identity pubkey>
+nodes:
+  testnet-1: { ip: 203.0.113.30 }        # single node: no unstaked_identity
+rpc_urls:
+  - https://api.testnet.solana.com
+sfdp_cluster: testnet                    # optional: testnet version requirements
+state_prefix: testnet                    # only if it shares a store with mainnet
+# Testnet halts and restarts more often than mainnet. Ride out about two
+# minutes of missed votes, and remind less often.
+failures_to_alert: 4
+realert_minutes: 120
+notify:
+  telegram:
+    bot_token: <%= ENV['TELEGRAM_BOT_TOKEN'] %>
+    chat_id: <%= ENV['TELEGRAM_CHAT_ID'] %>
+```
+
+- **`sfdp_cluster` does not pick the cluster.** It only picks which of the
+  delegation program's version requirements the versions check uses. Set it to
+  `testnet` *and* point `rpc_urls` at testnet. Mixing the two gives wrong results
+  and no error.
+- **Use testnet keys and IPs throughout.** Testnet has its own vote account,
+  identity and (usually) machines. A mainnet pubkey in a testnet config is
+  reported as a missing vote account or an unexpected identity.
+- **Watching mainnet and testnet together.** On the command line, run one
+  process per config file, each with its own `state_file`. In one shared store
+  (a Rails table), give the testnet config a `state_prefix`, so its keys don't
+  collide with mainnet's. `name` labels the alerts, so both can use one chat.
+- **Heartbeat.** A testnet config may leave out `heartbeat_url` when the
+  mainnet monitor runs in the same process and pings its own. A separate
+  testnet process needs its own, or its death goes unnoticed.
+
 ## Run
 
 ```bash
@@ -228,6 +271,8 @@ to load:
 ```ruby
 CONFIGS = { 'mainnet' => 'config/watchtower.yml', 'testnet' => 'config/watchtower_testnet.yml' }.freeze
 
+# Each network on its own queue (see below).
+queue_as { arguments.second == 'testnet' ? :watchtower_testnet : :watchtower }
 limits_concurrency to: 1, key: ->(check, network = 'mainnet') { "watchtower-#{network}-#{check}" }, on_conflict: :discard
 
 def perform(check, network = 'mainnet')
@@ -239,8 +284,29 @@ def perform(check, network = 'mainnet')
 end
 ```
 
-With Solid Queue, put each validator's checks on a queue with its own worker
-thread, so a slow endpoint for one never delays the checks of another.
+Schedule each testnet check with the network as its second argument, on the
+testnet queue. The mainnet entries above stay as they are, because `network`
+defaults to `'mainnet'`:
+
+```yaml
+# config/recurring.yml, next to the mainnet entries
+  watchtower_testnet_votes:
+    class: WatchtowerJob
+    args: [ 'votes', 'testnet' ]
+    queue: watchtower_testnet
+    schedule: every 30 seconds
+  watchtower_testnet_gossip:
+    class: WatchtowerJob
+    args: [ 'gossip', 'testnet' ]
+    queue: watchtower_testnet
+    schedule: every 2 minutes
+  # Add 'balances' and 'versions' the same way if the testnet config sets
+  # balances: and sfdp_cluster:.
+```
+
+With Solid Queue, give each queue its own worker thread in
+`config/queue.yml`, so a slow endpoint for one validator never delays the
+checks of another. Testnet's public RPC is often the slow one.
 
 A failing job never pings the heartbeat, so a crash loop is caught by the
 heartbeat service the same way a dead process is.

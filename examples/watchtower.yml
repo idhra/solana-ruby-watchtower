@@ -27,6 +27,8 @@ nodes:
 
 # Tried in order; the first to answer is used. Prefer endpoints your failover
 # tooling does NOT use, so one provider's outage cannot blind both at once.
+# These also decide WHICH cluster is watched: for testnet, list testnet
+# endpoints (e.g. https://api.testnet.solana.com). Leaving this out means mainnet.
 rpc_urls:
   - https://api.mainnet-beta.solana.com
 
