@@ -13,6 +13,11 @@
   Danger when the current epoch's requirement is not met, warning ahead of a
   coming epoch that raises it. The client is read from the version number:
   Agave and its forks 1.x–9.x, Frankendancer 0.x, Firedancer 26.x and later.
+- The gossip check notes when a node's standby key gossips from an address
+  other than the node's configured `ip`, which usually means the node was
+  re-addressed and the config is stale. It's informational: one message when
+  the addresses change, one when the key is back. The configured ips stay the
+  allowlist; nothing is learned from gossip.
 - `state_prefix` lets monitors for several validators share one store, such
   as one ActiveRecord table.
 - `Runner.new` takes `schedule:` (as `Config#schedule` gives it) in place of

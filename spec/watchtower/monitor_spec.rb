@@ -236,6 +236,51 @@ RSpec.describe Watchtower::Monitor do
       end
     end
 
+    describe 'ip drift' do
+      let(:new_ip) { '203.0.113.99' }
+
+      it 'notes once when a standby key gossips from an address not in the config' do
+        cluster.gossip = [[STAKED, IP_1], [STANDBY_2, new_ip]]
+        3.times { monitor.check_gossip }
+        drift = sent.grep(/standby key/)
+        expect(drift).to eq(["[test] ℹ️ node-2's standby key StandbyT… gossips from UNKNOWN HOST #{new_ip}, " \
+                             "not its configured ip #{IP_2}. If the node was re-addressed, update nodes.node-2.ip in the config"])
+        expect(state('drift:node-2')).not_to be_alerting
+      end
+
+      it 'notes when the key is back on its configured ip' do
+        cluster.gossip = [[STAKED, IP_1], [STANDBY_2, new_ip]]
+        monitor.check_gossip
+        cluster.gossip = [[STAKED, IP_1], [STANDBY_2, IP_2]]
+        2.times { monitor.check_gossip }
+        expect(sent.last).to eq("[test] ℹ️ node-2's standby key is no longer gossiping from #{new_ip}")
+        expect(sent.grep(/no longer gossiping/).size).to eq(1)
+      end
+
+      it 'names a configured node when the keys look swapped' do
+        cluster.gossip = [[STAKED, IP_2], [STANDBY_1, IP_1], [STANDBY_2, IP_1]]
+        monitor.check_gossip
+        expect(sent).to include(a_string_including("node-2's standby key StandbyT… gossips from node-1 (#{IP_1})"))
+      end
+
+      it 'says nothing while every standby key is where the config says' do
+        3.times { monitor.check_gossip }
+        expect(sent).to be_empty
+        expect(state('drift:node-2').last_message).to eq("node-2's standby key is on its configured ip, or not in gossip")
+      end
+
+      it 'offers the notice again when delivery fails' do
+        cluster.gossip = [[STAKED, IP_1], [STANDBY_2, new_ip]]
+        outbox.working = false
+        monitor.check_gossip
+        outbox.working = true
+        monitor.check_gossip
+        expect(sent.grep(/gossips from UNKNOWN HOST/).size).to eq(2)
+        monitor.check_gossip
+        expect(sent.grep(/gossips from UNKNOWN HOST/).size).to eq(2)
+      end
+    end
+
     it 'handles a single node with no standby key' do
       settings = base_settings('nodes' => { 'solo' => { 'ip' => IP_1 } })
       solo = described_class.new(Watchtower::Config.new(settings), store: store, notifier: outbox, heartbeat: nil,

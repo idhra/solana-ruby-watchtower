@@ -54,6 +54,16 @@ repeated on that level's interval, `level_realert_minutes` (30 min critical,
 A single change of the staked identity's address is a normal role switch. It
 gets an informational message, not an alert.
 
+The node IPs in the config are never learned from gossip. They are the
+allowlist the checks compare against, and a learned list would accept whatever
+address a key turned up at. They can go stale, though. When a node's
+standby key gossips from an address other than that node's configured `ip`,
+the gossip check sends an informational message (`drift:<name>`), so you
+can update the config. It's sent once when the addresses change, and once
+when the key is back where the config says. A node that's re-addressed
+usually also trips `node:<name>`, since nothing gossips from its old ip; the
+drift message tells you where it went.
+
 Every other alert is sent once when the check goes bad. It's repeated every
 `realert_minutes` (30) while the check stays bad, and followed by ✅ RESOLVED
 when it clears. Each message starts with `[name]`, so one chat can serve

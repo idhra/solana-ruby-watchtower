@@ -100,7 +100,10 @@ module Solana::Ruby::Watchtower
       staked  = answers.lazy.filter_map { |a| a.value.find { |e| e.pubkey == config.identity } }.first
       evaluate_staked_gossip(staked)
       evaluate_staked_location(staked.ip) if staked
-      config.nodes.each { |node| evaluate_node(node, entries.select { |e| e.ip == node.ip }) }
+      config.nodes.each do |node|
+        evaluate_node(node, entries.select { |e| e.ip == node.ip })
+        evaluate_drift(node, entries) if node.unstaked_identity
+      end
     end
 
     def check_balances
@@ -336,6 +339,31 @@ module Solana::Ruby::Watchtower
           [true, "#{node.name} is in gossip as #{known.uniq.join(' + ')}"]
         end
       evaluate("node:#{node.name}", ok: ok, message: message, failures_to_alert: 1)
+    end
+
+    # A node's standby key gossiping from an address other than the node's
+    # configured ip: usually the node was re-addressed or moved and the config is
+    # stale. The configured ips stay the allowlist the other checks trust, so this
+    # never changes them. It's informational: one message when the addresses
+    # change, one when the key is back where the config says.
+    def evaluate_drift(node, entries)
+      state    = store.fetch("drift:#{node.name}")
+      foreign  = entries.select { |e| e.pubkey == node.unstaked_identity && e.ip != node.ip }.map(&:ip).uniq.sort
+      previous = Array(state.data['ips'])
+      state.last_checked_at = @clock.call
+
+      if foreign.any?
+        state.last_message = "#{node.name}'s standby key #{short(node.unstaked_identity)} gossips from " \
+                             "#{foreign.map { |ip| where(ip) }.join(', ')}, not its configured ip #{node.ip}"
+        text = "ℹ️ #{state.last_message}. If the node was re-addressed, update nodes.#{node.name}.ip in the config"
+      else
+        state.last_message = "#{node.name}'s standby key is on its configured ip, or not in gossip"
+        text = "ℹ️ #{node.name}'s standby key is no longer gossiping from #{previous.join(', ')}" if previous.any?
+      end
+
+      # Recorded only once delivered, so a failed notice is offered again next run.
+      state.data = { 'ips' => foreign } if foreign == previous || @notifier.deliver(tag(text))
+      store.save(state)
     end
 
     def evaluate(key, ok:, message:, failures_to_alert: config.failures_to_alert)
